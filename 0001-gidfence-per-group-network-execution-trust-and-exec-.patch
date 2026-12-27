@@ -1,0 +1,829 @@
+From 6a03a400ab66b1cf415f5ed3a159ab5ffce2e4c0 Mon Sep 17 00:00:00 2001
+From: Jeremy Anderson <info@dcos.net>
+Date: Sat, 19 Dec 2026 16:18:21 -0500
+Subject: [PATCH 1/2] gidfence: per-group network, execution trust and exec
+ logging LSM
+
+Stackable LSM, reimplemented from docs/SPEC.md; grsecurity 3.1 (Linux
+4.9.24) served as a behaviour reference only, no code taken from it.
+
+- net_none_gid / net_out_gid / net_in_gid: refuse non-AF_UNIX socket
+  creation, connect(), or bind/listen/accept to a group's members
+- exec_trust_mode/gid, exec_owner_dirs: run and map executable code only
+  from trusted directories (idmapped-mount aware)
+- exec_log/exec_log_gid: one escaped record per execve with argv
+- kernel.gidfence.* sysctls, -1 = off, one-way 'locked'
+- key=value records, denials rate limited 10/5s
+
+All controls are off at boot.
+---
+ include/linux/lsm_count.h      |   7 ++
+ include/uapi/linux/lsm.h       |   1 +
+ security/Kconfig               |  11 ++-
+ security/Makefile              |   1 +
+ security/gidfence/Kconfig      |  15 +++
+ security/gidfence/Makefile     |   3 +
+ security/gidfence/exec_log.c   |  66 +++++++++++++
+ security/gidfence/exec_trust.c | 127 ++++++++++++++++++++++++
+ security/gidfence/gidfence.h   |  75 ++++++++++++++
+ security/gidfence/main.c       | 119 ++++++++++++++++++++++
+ security/gidfence/net.c        |  78 +++++++++++++++
+ security/gidfence/report.c     | 176 +++++++++++++++++++++++++++++++++
+ 12 files changed, 674 insertions(+), 5 deletions(-)
+ create mode 100644 security/gidfence/Kconfig
+ create mode 100644 security/gidfence/Makefile
+ create mode 100644 security/gidfence/exec_log.c
+ create mode 100644 security/gidfence/exec_trust.c
+ create mode 100644 security/gidfence/gidfence.h
+ create mode 100644 security/gidfence/main.c
+ create mode 100644 security/gidfence/net.c
+ create mode 100644 security/gidfence/report.c
+
+diff --git a/include/linux/lsm_count.h b/include/linux/lsm_count.h
+index 16eb49761..fa2112604 100644
+--- a/include/linux/lsm_count.h
++++ b/include/linux/lsm_count.h
+@@ -54,6 +54,12 @@
+ #define YAMA_ENABLED
+ #endif
+ 
++#if IS_ENABLED(CONFIG_SECURITY_GIDFENCE)
++#define GIDFENCE_ENABLED 1,
++#else
++#define GIDFENCE_ENABLED
++#endif
++
+ #if IS_ENABLED(CONFIG_SECURITY_LOADPIN)
+ #define LOADPIN_ENABLED 1,
+ #else
+@@ -117,6 +123,7 @@
+ 		APPARMOR_ENABLED	\
+ 		TOMOYO_ENABLED		\
+ 		YAMA_ENABLED		\
++		GIDFENCE_ENABLED	\
+ 		LOADPIN_ENABLED		\
+ 		LOCKDOWN_ENABLED	\
+ 		SAFESETID_ENABLED	\
+diff --git a/include/uapi/linux/lsm.h b/include/uapi/linux/lsm.h
+index 938593dfd..9bea6c1c2 100644
+--- a/include/uapi/linux/lsm.h
++++ b/include/uapi/linux/lsm.h
+@@ -65,6 +65,7 @@ struct lsm_ctx {
+ #define LSM_ID_IMA		111
+ #define LSM_ID_EVM		112
+ #define LSM_ID_IPE		113
++#define LSM_ID_GIDFENCE		190	/* out of tree: gidfence */
+ 
+ /*
+  * LSM_ATTR_XXX definitions identify different LSM attributes
+diff --git a/security/Kconfig b/security/Kconfig
+index 6f988431a..e0e4a133d 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -226,6 +226,7 @@ source "security/tomoyo/Kconfig"
+ source "security/apparmor/Kconfig"
+ source "security/loadpin/Kconfig"
+ source "security/yama/Kconfig"
++source "security/gidfence/Kconfig"
+ source "security/safesetid/Kconfig"
+ source "security/lockdown/Kconfig"
+ source "security/landlock/Kconfig"
+@@ -270,11 +271,11 @@ endchoice
+ config LSM
+ 	string "Ordered list of enabled LSMs"
+ 	depends on SECURITY
+-	default "landlock,lockdown,yama,loadpin,safesetid,smack,selinux,tomoyo,apparmor,ipe,bpf" if DEFAULT_SECURITY_SMACK
+-	default "landlock,lockdown,yama,loadpin,safesetid,apparmor,selinux,smack,tomoyo,ipe,bpf" if DEFAULT_SECURITY_APPARMOR
+-	default "landlock,lockdown,yama,loadpin,safesetid,tomoyo,ipe,bpf" if DEFAULT_SECURITY_TOMOYO
+-	default "landlock,lockdown,yama,loadpin,safesetid,ipe,bpf" if DEFAULT_SECURITY_DAC
+-	default "landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf"
++	default "landlock,lockdown,yama,gidfence,loadpin,safesetid,smack,selinux,tomoyo,apparmor,ipe,bpf" if DEFAULT_SECURITY_SMACK
++	default "landlock,lockdown,yama,gidfence,loadpin,safesetid,apparmor,selinux,smack,tomoyo,ipe,bpf" if DEFAULT_SECURITY_APPARMOR
++	default "landlock,lockdown,yama,gidfence,loadpin,safesetid,tomoyo,ipe,bpf" if DEFAULT_SECURITY_TOMOYO
++	default "landlock,lockdown,yama,gidfence,loadpin,safesetid,ipe,bpf" if DEFAULT_SECURITY_DAC
++	default "landlock,lockdown,yama,gidfence,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf"
+ 	help
+ 	  A comma-separated list of LSMs, in initialization order.
+ 	  Any LSMs left off this list, except for those with order
+diff --git a/security/Makefile b/security/Makefile
+index 22ff4c8bd..d3db8391c 100644
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_HAS_SECURITY_AUDIT)	+= lsm_audit.o
+ obj-$(CONFIG_SECURITY_TOMOYO)		+= tomoyo/
+ obj-$(CONFIG_SECURITY_APPARMOR)		+= apparmor/
+ obj-$(CONFIG_SECURITY_YAMA)		+= yama/
++obj-$(CONFIG_SECURITY_GIDFENCE)		+= gidfence/
+ obj-$(CONFIG_SECURITY_LOADPIN)		+= loadpin/
+ obj-$(CONFIG_SECURITY_SAFESETID)       += safesetid/
+ obj-$(CONFIG_SECURITY_LOCKDOWN_LSM)	+= lockdown/
+diff --git a/security/gidfence/Kconfig b/security/gidfence/Kconfig
+new file mode 100644
+index 000000000..a26f8b047
+--- /dev/null
++++ b/security/gidfence/Kconfig
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SECURITY_GIDFENCE
++	bool "gidfence: per-group network, execution and logging controls"
++	depends on SECURITY && SYSCTL
++	default n
++	help
++	  gidfence lets an administrator take network access away from the
++	  members of chosen groups, limit where they may run programs from,
++	  and log what they execute. Controls are set in
++	  /proc/sys/kernel/gidfence/ and are all inactive until a group is
++	  assigned; kernel.gidfence.locked=1 freezes them until reboot.
++
++	  See Documentation in the gidfence project for the full behaviour.
++
++	  If you are unsure how to answer this question, answer N.
+diff --git a/security/gidfence/Makefile b/security/gidfence/Makefile
+new file mode 100644
+index 000000000..068b66472
+--- /dev/null
++++ b/security/gidfence/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SECURITY_GIDFENCE) := gidfence.o
++gidfence-y := main.o report.o net.o exec_trust.o exec_log.o
+diff --git a/security/gidfence/exec_log.c b/security/gidfence/exec_log.c
+new file mode 100644
+index 000000000..67b4ccd91
+--- /dev/null
++++ b/security/gidfence/exec_log.c
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: execution log (docs/SPEC.md section 4).
++ *
++ * Runs once per execve(), after the argument strings were copied into the
++ * new mm, where they start at bprm->p: argv[0], NUL, argv[1], NUL, ...,
++ * then the environment, which is never read past argc strings. Each
++ * argument is escaped and the list joined with spaces, so an argument
++ * containing a space shows as \x20 and the boundaries stay unambiguous.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#include <linux/mm.h>
++#include <linux/slab.h>
++
++#include "gidfence.h"
++
++#define GF_ARGV_BYTES 200
++#define GF_ARGV_TEXT (4 * GF_ARGV_BYTES + 1)
++
++static bool gf_exec_logged(void)
++{
++	switch (READ_ONCE(gf_config.exec_log)) {
++	case 1:
++		return gf_member(READ_ONCE(gf_config.exec_log_gid));
++	case 2:
++		return true;
++	default:
++		return false;
++	}
++}
++
++int gf_bprm_creds_for_exec(struct linux_binprm *bprm)
++{
++	char raw[GF_ARGV_BYTES];
++	char *text, *arg;
++	size_t used = 0;
++	int len, n;
++
++	if (!gf_exec_logged())
++		return 0;
++
++	text = kmalloc(GF_ARGV_TEXT, GFP_KERNEL);
++	if (!text)
++		return 0;
++	text[0] = '\0';
++
++	len = access_remote_vm(bprm->mm, bprm->p, raw, sizeof(raw), FOLL_FORCE);
++	for (arg = raw, n = 0; len > 0 && n < bprm->argc && arg < raw + len; n++) {
++		size_t alen = strnlen(arg, raw + len - arg);
++
++		if (n && used + 1 < GF_ARGV_TEXT)
++			text[used++] = ' ';
++		used += gf_escape(text + used, GF_ARGV_TEXT - used, arg, alen,
++				  GF_ESC_SPACE);
++		arg += alen + 1;
++	}
++	text[used] = '\0';
++
++	gf_exec_record(&bprm->file->f_path, text);
++	kfree(text);
++	return 0;
++}
+diff --git a/security/gidfence/exec_trust.c b/security/gidfence/exec_trust.c
+new file mode 100644
+index 000000000..514eeb6f4
+--- /dev/null
++++ b/security/gidfence/exec_trust.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: execution trust (docs/SPEC.md section 3).
++ *
++ * A restricted user runs code only from trusted directories: owned by
++ * root, writable by no one else, and the file not writable by "other".
++ * exec_owner_dirs applies a looser rule (root's or the user's own
++ * directory) to every other non-root user. Ownership is read through the
++ * mount's ID mapping, so idmapped mounts are judged by the IDs users see.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/mnt_idmapping.h>
++#include <linux/slab.h>
++
++#include "gidfence.h"
++
++enum gf_dir_rule {
++	GF_ROOT_DIRS,		/* restricted users */
++	GF_ROOT_OR_OWN_DIRS,	/* exec_owner_dirs, everyone else */
++};
++
++/* NULL when @file in @dir passes @rule, else the reason code. */
++static const char *gf_dir_verdict(struct mnt_idmap *idmap,
++				  const struct inode *dir,
++				  const struct inode *file,
++				  enum gf_dir_rule rule)
++{
++	vfsuid_t owner = i_uid_into_vfsuid(idmap, dir);
++	vfsgid_t group = i_gid_into_vfsgid(idmap, dir);
++	bool root_owned = vfsuid_eq_kuid(owner, GLOBAL_ROOT_UID);
++
++	if (!root_owned) {
++		if (rule == GF_ROOT_DIRS)
++			return "dir-not-root";
++		if (!vfsuid_eq_kuid(owner, current_uid()))
++			return "dir-not-root-or-owner";
++	}
++	if (dir->i_mode & S_IWOTH)
++		return "dir-other-writable";
++	if ((dir->i_mode & S_IWGRP) && !vfsgid_eq_kgid(group, GLOBAL_ROOT_GID))
++		return "dir-group-writable";
++	if (file->i_mode & S_IWOTH)
++		return "file-other-writable";
++	return NULL;
++}
++
++/* Which rule binds the current user, or -1 for none. */
++static int gf_rule_for_caller(void)
++{
++	int mode = READ_ONCE(gf_config.exec_trust_mode);
++	bool member = gf_member(READ_ONCE(gf_config.exec_trust_gid));
++
++	if (uid_eq(current_uid(), GLOBAL_ROOT_UID))
++		return -1;
++	if ((mode == 1 && member) || (mode == 2 && !member))
++		return GF_ROOT_DIRS;
++	if (READ_ONCE(gf_config.exec_owner_dirs))
++		return GF_ROOT_OR_OWN_DIRS;
++	return -1;
++}
++
++static int gf_exec_gate(struct file *file, const char *op)
++{
++	char *buf, *path, *detail;
++	const char *reason;
++	struct dentry *dir;
++	int rule;
++
++	rule = gf_rule_for_caller();
++	if (rule < 0)
++		return 0;
++
++	dir = dget_parent(file->f_path.dentry);
++	reason = gf_dir_verdict(file_mnt_idmap(file), d_inode(dir),
++				file_inode(file), rule);
++	dput(dir);
++	if (!reason)
++		return 0;
++
++	/* path="<escaped>": the escaped part is capped so the closing quote
++	 * always fits in the record (gf_deny keeps up to GF_DETAIL bytes).
++	 */
++	buf = kmalloc(PATH_MAX + GF_DETAIL, GFP_KERNEL);
++	if (!buf) {
++		gf_deny(op, reason, NULL);
++		return -EACCES;
++	}
++	detail = buf + PATH_MAX;
++	path = gf_path_text(&file->f_path, buf, PATH_MAX);
++	strscpy(detail, "path=\"", GF_DETAIL);
++	gf_escape(detail + 6, GF_DETAIL - 8, path ? path : "-",
++		  path ? strlen(path) : 1, 0);
++	strlcat(detail, "\"", GF_DETAIL);
++	gf_deny(op, reason, detail);
++	kfree(buf);
++	return -EACCES;
++}
++
++int gf_bprm_check(struct linux_binprm *bprm)
++{
++	return gf_exec_gate(bprm->file, "exec");
++}
++
++int gf_mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
++		 unsigned long flags)
++{
++	/* Only executable mappings of files are judged. */
++	if (file && (prot & PROT_EXEC))
++		return gf_exec_gate(file, "mmap");
++	return 0;
++}
++
++int gf_file_mprotect(struct vm_area_struct *vma, unsigned long reqprot,
++		     unsigned long prot)
++{
++	if (!vma->vm_file || !(prot & PROT_EXEC) || (vma->vm_flags & VM_EXEC))
++		return 0;
++	return gf_exec_gate(vma->vm_file, "mprotect");
++}
+diff --git a/security/gidfence/gidfence.h b/security/gidfence/gidfence.h
+new file mode 100644
+index 000000000..ce5e747f8
+--- /dev/null
++++ b/security/gidfence/gidfence.h
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * gidfence: per-group network, execution and logging controls.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#ifndef _SECURITY_GIDFENCE_H
++#define _SECURITY_GIDFENCE_H
++
++#include <linux/binfmts.h>
++#include <linux/cred.h>
++#include <linux/net.h>
++#include <linux/uidgid.h>
++
++#define GF_OFF (-1)
++
++/* Longest event-specific detail pair a denial record carries. */
++#define GF_DETAIL 448
++
++/* Values of /proc/sys/kernel/gidfence/<name>; see docs/SPEC.md. */
++struct gf_config {
++	int net_none_gid;
++	int net_out_gid;
++	int net_in_gid;
++	int exec_trust_mode;	/* 0 off, 1 members restricted, 2 non-members */
++	int exec_trust_gid;
++	int exec_owner_dirs;
++	int exec_log;		/* 0 off, 1 members of exec_log_gid, 2 all */
++	int exec_log_gid;
++	int locked;
++};
++
++extern struct gf_config gf_config;
++
++/* True when @gid is set (not GF_OFF) and the current task belongs to it. */
++static inline bool gf_member(int gid)
++{
++	kgid_t kgid;
++
++	if (gid < 0)
++		return false;
++	kgid = make_kgid(&init_user_ns, gid);
++	return gid_valid(kgid) && in_group_p(kgid);
++}
++
++/* report.c */
++void gf_deny(const char *op, const char *reason, const char *detail);
++void gf_exec_record(const struct path *program, const char *argv);
++#define GF_ESC_SPACE 0x1	/* also escape spaces (argument lists) */
++size_t gf_escape(char *dst, size_t size, const char *src, size_t len,
++		 unsigned int flags);
++char *gf_path_text(const struct path *path, char *buf, int len);
++
++/* net.c */
++int gf_socket_create(int family, int type, int protocol, int kern);
++int gf_socket_bind(struct socket *sock, struct sockaddr *address, int addrlen);
++int gf_socket_connect(struct socket *sock, struct sockaddr *address,
++		      int addrlen);
++int gf_socket_listen(struct socket *sock, int backlog);
++int gf_socket_accept(struct socket *sock, struct socket *newsock);
++
++/* exec_trust.c */
++int gf_bprm_check(struct linux_binprm *bprm);
++int gf_mmap_file(struct file *file, unsigned long reqprot, unsigned long prot,
++		 unsigned long flags);
++int gf_file_mprotect(struct vm_area_struct *vma, unsigned long reqprot,
++		     unsigned long prot);
++
++/* exec_log.c */
++int gf_bprm_creds_for_exec(struct linux_binprm *bprm);
++
++#endif /* _SECURITY_GIDFENCE_H */
+diff --git a/security/gidfence/main.c b/security/gidfence/main.c
+new file mode 100644
+index 000000000..f5471582c
+--- /dev/null
++++ b/security/gidfence/main.c
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: settings, sysctl interface and LSM registration.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#include <linux/capability.h>
++#include <linux/init.h>
++#include <linux/lsm_hooks.h>
++#include <linux/mutex.h>
++#include <linux/sysctl.h>
++#include <uapi/linux/lsm.h>
++
++#include "gidfence.h"
++
++struct gf_config gf_config __read_mostly = {
++	.net_none_gid	= GF_OFF,
++	.net_out_gid	= GF_OFF,
++	.net_in_gid	= GF_OFF,
++	.exec_trust_gid	= GF_OFF,
++	.exec_log_gid	= GF_OFF,
++};
++
++static DEFINE_MUTEX(gf_config_mutex);
++static int gf_minus_one = -1;
++
++
++/*
++ * All settings share this handler. A write needs CAP_SYS_ADMIN and an
++ * unlocked configuration; once "locked" reads 1 nothing is writable.
++ */
++static int gf_sysctl(const struct ctl_table *table, int write, void *buffer,
++		     size_t *lenp, loff_t *ppos)
++{
++	int err;
++
++	if (!write)
++		return proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	mutex_lock(&gf_config_mutex);
++	if (READ_ONCE(gf_config.locked))
++		err = -EPERM;
++	else
++		err = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	mutex_unlock(&gf_config_mutex);
++
++	if (err == -EPERM) {
++		char detail[64];
++
++		snprintf(detail, sizeof(detail), "setting=%s", table->procname);
++		gf_deny("sysctl", "config-locked", detail);
++	}
++	return err;
++}
++
++#define GF_SETTING(field, lo, hi)				\
++	{							\
++		.procname	= #field,			\
++		.data		= &gf_config.field,		\
++		.maxlen		= sizeof(int),			\
++		.mode		= 0600,				\
++		.proc_handler	= gf_sysctl,			\
++		.extra1		= (lo),				\
++		.extra2		= (hi),				\
++	}
++
++static const struct ctl_table gf_sysctl_table[] = {
++	GF_SETTING(net_none_gid,    &gf_minus_one, SYSCTL_INT_MAX),
++	GF_SETTING(net_out_gid,     &gf_minus_one, SYSCTL_INT_MAX),
++	GF_SETTING(net_in_gid,      &gf_minus_one, SYSCTL_INT_MAX),
++	GF_SETTING(exec_trust_mode, SYSCTL_ZERO,   SYSCTL_TWO),
++	GF_SETTING(exec_trust_gid,  &gf_minus_one, SYSCTL_INT_MAX),
++	GF_SETTING(exec_owner_dirs, SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(exec_log,        SYSCTL_ZERO,   SYSCTL_TWO),
++	GF_SETTING(exec_log_gid,    &gf_minus_one, SYSCTL_INT_MAX),
++	GF_SETTING(locked,          SYSCTL_ZERO,   SYSCTL_ONE),
++};
++
++static const struct lsm_id gf_lsmid = {
++	.name	= "gidfence",
++	.id	= LSM_ID_GIDFENCE,
++};
++
++static struct security_hook_list gf_hooks[] __ro_after_init = {
++	LSM_HOOK_INIT(socket_create, gf_socket_create),
++	LSM_HOOK_INIT(socket_bind, gf_socket_bind),
++	LSM_HOOK_INIT(socket_connect, gf_socket_connect),
++	LSM_HOOK_INIT(socket_listen, gf_socket_listen),
++	LSM_HOOK_INIT(socket_accept, gf_socket_accept),
++	LSM_HOOK_INIT(bprm_check_security, gf_bprm_check),
++	LSM_HOOK_INIT(mmap_file, gf_mmap_file),
++	LSM_HOOK_INIT(file_mprotect, gf_file_mprotect),
++	LSM_HOOK_INIT(bprm_creds_for_exec, gf_bprm_creds_for_exec),
++};
++
++static int __init gf_sysctl_init(void)
++{
++	if (!register_sysctl("kernel/gidfence", gf_sysctl_table))
++		pr_err("gidfence: cannot register kernel/gidfence sysctls\n");
++	return 0;
++}
++late_initcall(gf_sysctl_init);
++
++static int __init gf_init(void)
++{
++	security_add_hooks(gf_hooks, ARRAY_SIZE(gf_hooks), &gf_lsmid);
++	pr_info("gidfence: active; every control is off until a group is set\n");
++	return 0;
++}
++
++DEFINE_LSM(gidfence) = {
++	.name = "gidfence",
++	.init = gf_init,
++};
+diff --git a/security/gidfence/net.c b/security/gidfence/net.c
+new file mode 100644
+index 000000000..3f39e98e9
+--- /dev/null
++++ b/security/gidfence/net.c
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: network controls (docs/SPEC.md section 2).
++ *
++ *   net_none_gid  members may create AF_UNIX sockets only
++ *   net_out_gid   members may not connect() to a non-AF_UNIX address
++ *   net_in_gid    members may not bind(), listen() or accept() outside
++ *                 AF_UNIX
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#include <linux/socket.h>
++#include <net/sock.h>
++
++#include "gidfence.h"
++
++/* -EACCES (and a record) when the caller belongs to @gid and @family is
++ * not AF_UNIX; 0 otherwise.
++ */
++static int gf_net_gate(int gid, int family, const char *op,
++		       const char *reason)
++{
++	char detail[24];
++
++	if (family == AF_UNIX || !gf_member(gid))
++		return 0;
++	snprintf(detail, sizeof(detail), "family=%d", family);
++	gf_deny(op, reason, detail);
++	return -EACCES;
++}
++
++/* Address family of a caller-supplied sockaddr, or AF_UNIX when it is too
++ * short to carry one (the socket layer rejects it right after).
++ */
++static int gf_addr_family(const struct sockaddr *address, int addrlen)
++{
++	if (addrlen < (int)offsetofend(struct sockaddr, sa_family))
++		return AF_UNIX;
++	return address->sa_family;
++}
++
++int gf_socket_create(int family, int type, int protocol, int kern)
++{
++	if (kern)
++		return 0;
++	return gf_net_gate(READ_ONCE(gf_config.net_none_gid), family,
++			   "socket", "net-none-group");
++}
++
++int gf_socket_connect(struct socket *sock, struct sockaddr *address,
++		      int addrlen)
++{
++	return gf_net_gate(READ_ONCE(gf_config.net_out_gid),
++			   gf_addr_family(address, addrlen), "connect",
++			   "net-out-group");
++}
++
++int gf_socket_bind(struct socket *sock, struct sockaddr *address, int addrlen)
++{
++	return gf_net_gate(READ_ONCE(gf_config.net_in_gid),
++			   gf_addr_family(address, addrlen), "bind",
++			   "net-in-group");
++}
++
++int gf_socket_listen(struct socket *sock, int backlog)
++{
++	return gf_net_gate(READ_ONCE(gf_config.net_in_gid),
++			   sock->sk->sk_family, "listen", "net-in-group");
++}
++
++int gf_socket_accept(struct socket *sock, struct socket *newsock)
++{
++	return gf_net_gate(READ_ONCE(gf_config.net_in_gid),
++			   sock->sk->sk_family, "accept", "net-in-group");
++}
+diff --git a/security/gidfence/report.c b/security/gidfence/report.c
+new file mode 100644
+index 000000000..bef861ed6
+--- /dev/null
++++ b/security/gidfence/report.c
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: log records.
++ *
++ * One line per event, key=value pairs, for example
++ *   gidfence: action=deny op=connect reason=net-out-group pid=812
++ *   comm="curl" exe="/usr/bin/curl" uid=1003 euid=1003 gid=1003 egid=1003
++ *   ppid=790 pcomm="bash" pexe="/bin/bash" puid=1003
++ * Quoted values are escaped (\xNN for '"', '\\' and non-printable bytes),
++ * so a record is always one line and splits unambiguously.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/ratelimit.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/slab.h>
++
++#include "gidfence.h"
++
++#define GF_TEXT 512
++
++/* Denials: at most 10 records per 5 seconds; exec records are not limited. */
++static DEFINE_RATELIMIT_STATE(gf_deny_limit, 5 * HZ, 10);
++
++/*
++ * Copy @len bytes of @src into @dst as printable text: '"', '\\', bytes
++ * outside 0x20..0x7e and, with GF_ESC_SPACE, spaces become \xNN. Stops
++ * before an escape that would not fit; always NUL-terminates.
++ */
++size_t gf_escape(char *dst, size_t size, const char *src, size_t len,
++		 unsigned int flags)
++{
++	static const char hex[] = "0123456789abcdef";
++	size_t out = 0, i;
++
++	if (!size)
++		return 0;
++	for (i = 0; i < len; i++) {
++		unsigned char c = src[i];
++		bool plain = c > 0x20 && c < 0x7f && c != '"' && c != '\\';
++
++		if (c == ' ' && !(flags & GF_ESC_SPACE))
++			plain = true;
++		size_t need = plain ? 1 : 4;
++
++		if (out + need >= size)
++			break;
++		if (plain) {
++			dst[out++] = c;
++			continue;
++		}
++		dst[out++] = '\\';
++		dst[out++] = 'x';
++		dst[out++] = hex[c >> 4];
++		dst[out++] = hex[c & 0xf];
++	}
++	dst[out] = '\0';
++	return out;
++}
++
++char *gf_path_text(const struct path *path, char *buf, int len)
++{
++	char *p = d_path(path, buf, len);
++
++	return IS_ERR(p) ? NULL : p;
++}
++
++/* Escaped path of @task's executable into @out; "-" when it has none. */
++static void gf_exe_text(struct task_struct *task, char *out, size_t size,
++			char *scratch)
++{
++	struct file *exe = get_task_exe_file(task);
++	char *p = NULL;
++
++	if (exe) {
++		p = gf_path_text(&exe->f_path, scratch, GF_TEXT);
++		fput(exe);
++	}
++	if (p)
++		gf_escape(out, size, p, strlen(p), 0);
++	else
++		strscpy(out, "-", size);
++}
++
++struct gf_buffers {
++	char scratch[GF_TEXT];
++	char exe[GF_TEXT];
++	char pexe[GF_TEXT];
++	char comm[2 * TASK_COMM_LEN];
++	char pcomm[2 * TASK_COMM_LEN];
++};
++
++/* @head already holds the event-specific pairs, without a trailing space. */
++static void gf_emit(const char *level, const char *head)
++{
++	const struct cred *cred = current_cred(), *pcred;
++	struct task_struct *parent;
++	struct gf_buffers *b;
++	char comm[TASK_COMM_LEN];
++
++	b = kmalloc(sizeof(*b), GFP_KERNEL);
++	if (!b)
++		return;
++
++	get_task_comm(comm, current);
++	gf_escape(b->comm, sizeof(b->comm), comm, strlen(comm), 0);
++	gf_exe_text(current, b->exe, sizeof(b->exe), b->scratch);
++
++	rcu_read_lock();
++	parent = get_task_struct(rcu_dereference(current->real_parent));
++	rcu_read_unlock();
++	pcred = get_task_cred(parent);
++	get_task_comm(comm, parent);
++	gf_escape(b->pcomm, sizeof(b->pcomm), comm, strlen(comm), 0);
++	gf_exe_text(parent, b->pexe, sizeof(b->pexe), b->scratch);
++
++	printk("%sgidfence: %s pid=%d comm=\"%s\" exe=\"%s\" uid=%u euid=%u gid=%u egid=%u ppid=%d pcomm=\"%s\" pexe=\"%s\" puid=%u\n",
++	       level, head, task_tgid_nr(current), b->comm, b->exe,
++	       from_kuid(&init_user_ns, cred->uid),
++	       from_kuid(&init_user_ns, cred->euid),
++	       from_kgid(&init_user_ns, cred->gid),
++	       from_kgid(&init_user_ns, cred->egid),
++	       task_tgid_nr(parent), b->pcomm, b->pexe,
++	       from_kuid(&init_user_ns, pcred->uid));
++
++	put_cred(pcred);
++	put_task_struct(parent);
++	kfree(b);
++}
++
++/*
++ * @detail is an optional extra pair, already formatted (e.g. `family=10`
++ * or `path="/tmp/x"`); NULL for none.
++ */
++void gf_deny(const char *op, const char *reason, const char *detail)
++{
++	char head[GF_DETAIL + 96];
++
++	if (!__ratelimit(&gf_deny_limit))
++		return;
++	snprintf(head, sizeof(head), "action=deny op=%s reason=%s%s%s", op,
++		 reason, detail ? " " : "", detail ? detail : "");
++	gf_emit(KERN_ALERT, head);
++}
++
++struct gf_exec_text {
++	char raw[GF_TEXT];
++	char quoted[GF_TEXT];
++	char head[2 * GF_TEXT];
++};
++
++/* @argv is already escaped (see exec_log.c). */
++void gf_exec_record(const struct path *program, const char *argv)
++{
++	struct gf_exec_text *t;
++	char *path;
++
++	t = kmalloc(sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return;
++	path = gf_path_text(program, t->raw, sizeof(t->raw));
++	if (path)
++		gf_escape(t->quoted, sizeof(t->quoted), path, strlen(path), 0);
++	else
++		strscpy(t->quoted, "-", sizeof(t->quoted));
++	snprintf(t->head, sizeof(t->head),
++		 "action=exec path=\"%s\" argv=\"%s\"", t->quoted, argv);
++	gf_emit(KERN_INFO, t->head);
++	kfree(t);
++}
+-- 
+2.56.1
+

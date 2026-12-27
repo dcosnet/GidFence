@@ -1,0 +1,219 @@
+From 4eb03cffdebe2ce298e11bed7c1e49dbd6332916 Mon Sep 17 00:00:00 2001
+From: Jeremy Anderson <info@dcos.net>
+Date: Sat, 26 Dec 2026 07:39:59 -0500
+Subject: [PATCH 5/5] gidfence: user isolation of processes in /proc
+
+kernel.gidfence.user_isolation=1 limits what a task sees in /proc to
+processes whose real or effective UID is its own filesystem UID, plus its
+own thread group: ps, top and pgrep list that user's processes only.
+Kernel threads (the kthreadd tree) are visible to root alone. Members of
+kernel.gidfence.user_isolation_gid see every other process; root sees
+everything. Hidden processes are skipped in readdir, and lookup, stat and
+open fail with ENOENT.
+
+procfs calls gidfence_proc_visible() from has_pid_permissions(),
+proc_pid_permission() and proc_pid_lookup(); the lookup hunk sits before
+the hidepid block, away from RSBAC's PROC_HIDE hunks. Both settings are
+off at boot.
+
+Tested under QEMU: 128 of 128 acceptance checks pass (21 for isolation)
+on the release configuration; the isolation checks without the
+kernel-thread rule also passed on a PROVE_LOCKING and DEBUG_ATOMIC_SLEEP
+build with no lockdep or RCU warnings.
+---
+ fs/proc/base.c               | 10 ++++++++
+ include/linux/gidfence.h     | 13 ++++++++--
+ security/gidfence/Makefile   |  2 +-
+ security/gidfence/gidfence.h |  2 ++
+ security/gidfence/main.c     |  3 +++
+ security/gidfence/procs.c    | 48 ++++++++++++++++++++++++++++++++++++
+ 6 files changed, 75 insertions(+), 3 deletions(-)
+ create mode 100644 security/gidfence/procs.c
+
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 848074535..3610b4356 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -86,6 +86,7 @@
+ #include <linux/user_namespace.h>
+ #include <linux/fs_parser.h>
+ #include <linux/fs_struct.h>
++#include <linux/gidfence.h>
+ #include <linux/slab.h>
+ #include <linux/sched/autogroup.h>
+ #include <linux/sched/mm.h>
+@@ -726,6 +727,8 @@ static bool has_pid_permissions(struct proc_fs_info *fs_info,
+ 				 struct task_struct *task,
+ 				 enum proc_hidepid hide_pid_min)
+ {
++	if (!gidfence_proc_visible(task))
++		return false;
+ 	/*
+ 	 * If 'hidpid' mount option is set force a ptrace check,
+ 	 * we indicate that we are using a filesystem syscall
+@@ -752,6 +755,10 @@ static int proc_pid_permission(struct mnt_idmap *idmap,
+ 	task = get_proc_task(inode);
+ 	if (!task)
+ 		return -ESRCH;
++	if (!gidfence_proc_visible(task)) {
++		put_task_struct(task);
++		return -ENOENT;
++	}
+ 	has_perms = has_pid_permissions(fs_info, task, HIDEPID_NO_ACCESS);
+ 	put_task_struct(task);
+ 
+@@ -3514,6 +3521,9 @@ struct dentry *proc_pid_lookup(struct dentry *dentry, unsigned int flags)
+ 	if (!task)
+ 		goto out;
+ 
++	if (!gidfence_proc_visible(task))
++		goto out_put_task;
++
+ 	/* Limit procfs to only ptraceable tasks */
+ 	if (fs_info->hide_pid == HIDEPID_NOT_PTRACEABLE) {
+ 		if (!has_pid_permissions(fs_info, task, HIDEPID_NO_ACCESS))
+diff --git a/include/linux/gidfence.h b/include/linux/gidfence.h
+index 577e08d8c..82539c692 100644
+--- a/include/linux/gidfence.h
++++ b/include/linux/gidfence.h
+@@ -1,8 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * gidfence entry points called from the VFS, the signal code and fork, for
+- * checks and records no LSM hook can make (docs/SPEC.md sections 5, 6
+- * and 9).
++ * checks and records no LSM hook can make (docs/SPEC.md sections 5, 6,
++ * 9 and 11).
+  *
+  * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
+  */
+@@ -13,6 +13,8 @@
+ #include <linux/path.h>
+ #include <linux/signal_types.h>
+ 
++struct task_struct;
++
+ #ifdef CONFIG_SECURITY_GIDFENCE
+ /*
+  * Called when a path walk that followed symlinks opens @target.
+@@ -28,6 +30,8 @@ void gidfence_chdir_record(const struct path *dir);
+ void gidfence_fatal_signal(int sig, const kernel_siginfo_t *info);
+ /* Called by kernel_clone() when copy_process() failed with @err. */
+ void gidfence_fork_failed(long err);
++/* Called by procfs: may the current task see process @task in /proc? */
++bool gidfence_proc_visible(struct task_struct *task);
+ #else
+ static inline int gidfence_link_owner_check(vfsuid_t link_owner, bool mixed,
+ 					    const struct path *target)
+@@ -46,6 +50,11 @@ static inline void gidfence_fatal_signal(int sig, const kernel_siginfo_t *info)
+ static inline void gidfence_fork_failed(long err)
+ {
+ }
++
++static inline bool gidfence_proc_visible(struct task_struct *task)
++{
++	return true;
++}
+ #endif
+ 
+ #endif /* _LINUX_GIDFENCE_H */
+diff --git a/security/gidfence/Makefile b/security/gidfence/Makefile
+index a588286e9..7d23a7eb3 100644
+--- a/security/gidfence/Makefile
++++ b/security/gidfence/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_SECURITY_GIDFENCE) := gidfence.o
+-gidfence-y := main.o report.o net.o exec_trust.o exec_log.o paths.o chroot.o audit.o admin.o
++gidfence-y := main.o report.o net.o exec_trust.o exec_log.o paths.o chroot.o audit.o admin.o procs.o
+diff --git a/security/gidfence/gidfence.h b/security/gidfence/gidfence.h
+index a871c16d1..e7cbdfeec 100644
+--- a/security/gidfence/gidfence.h
++++ b/security/gidfence/gidfence.h
+@@ -46,6 +46,8 @@ struct gf_config {
+ 	int settime_log;	/* 0/1: clock and timezone changes */
+ 	int signal_log;		/* 0/1: tasks killed by a core-dump signal */
+ 	int forkfail_log;	/* 0/1: fork/clone failures */
++	int user_isolation;	/* 0/1: /proc shows only the user's own processes */
++	int user_isolation_gid;	/* members see every process */
+ 	int locked;
+ };
+ 
+diff --git a/security/gidfence/main.c b/security/gidfence/main.c
+index 7dff37e89..c7c514046 100644
+--- a/security/gidfence/main.c
++++ b/security/gidfence/main.c
+@@ -24,6 +24,7 @@ struct gf_config gf_config __read_mostly = {
+ 	.exec_log_gid	= GF_OFF,
+ 	.link_owner_gid	= GF_OFF,
+ 	.procnet_gid	= GF_OFF,
++	.user_isolation_gid = GF_OFF,
+ };
+ 
+ bool gf_enabled __ro_after_init;
+@@ -91,6 +92,8 @@ static const struct ctl_table gf_sysctl_table[] = {
+ 	GF_SETTING(settime_log,     SYSCTL_ZERO,   SYSCTL_ONE),
+ 	GF_SETTING(signal_log,      SYSCTL_ZERO,   SYSCTL_ONE),
+ 	GF_SETTING(forkfail_log,    SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(user_isolation_gid, &gf_minus_one, SYSCTL_INT_MAX),
++	GF_SETTING(user_isolation,  SYSCTL_ZERO,   SYSCTL_ONE),
+ 	GF_SETTING(locked,          SYSCTL_ZERO,   SYSCTL_ONE),
+ };
+ 
+diff --git a/security/gidfence/procs.c b/security/gidfence/procs.c
+new file mode 100644
+index 000000000..1e92bb603
+--- /dev/null
++++ b/security/gidfence/procs.c
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: user isolation of processes (docs/SPEC.md section 11).
++ *
++ * With user_isolation=1 a task sees in /proc only the processes whose real
++ * or effective UID is its own filesystem UID, its own thread group, and
++ * nothing else: ps, top and pgrep list that user's processes alone. Kernel
++ * threads (the kthreadd tree) are root's alone, whatever groups the
++ * caller has. Root (filesystem UID 0) sees every process, members of
++ * user_isolation_gid every process but kernel threads.
++ * Hidden processes are absent from /proc listings, and looking them up by
++ * number, stat() and open() fail with ENOENT as if they did not exist.
++ * Being a visibility rule that readdir applies to every entry, it makes no
++ * records.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ */
++#include <linux/cred.h>
++#include <linux/gidfence.h>
++#include <linux/rcupdate.h>
++#include <linux/sched/signal.h>
++
++#include "gidfence.h"
++
++bool gidfence_proc_visible(struct task_struct *task)
++{
++	kuid_t me;
++	bool same;
++
++	if (!gf_enabled || !READ_ONCE(gf_config.user_isolation))
++		return true;
++	me = current_fsuid();
++	if (uid_eq(me, GLOBAL_ROOT_UID) || same_thread_group(task, current))
++		return true;
++	if (task->flags & PF_KTHREAD)
++		return false;
++	if (gf_member(READ_ONCE(gf_config.user_isolation_gid)))
++		return true;
++
++	rcu_read_lock();
++	{
++		const struct cred *tcred = __task_cred(task);
++
++		same = uid_eq(tcred->uid, me) || uid_eq(tcred->euid, me);
++	}
++	rcu_read_unlock();
++	return same;
++}
+-- 
+2.98.0
+

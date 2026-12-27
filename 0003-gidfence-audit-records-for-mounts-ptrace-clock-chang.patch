@@ -1,0 +1,610 @@
+From e70d94d42c2b06e1bba203090d8238a2e6e4c64d Mon Sep 17 00:00:00 2001
+From: Jeremy Anderson <info@dcos.net>
+Date: Sat, 26 Dec 2026 07:12:58 -0500
+Subject: [PATCH 3/5] gidfence: audit records for mounts, ptrace, clock
+ changes, fatal signals and failed forks
+
+Implements docs/SPEC.md section 9 (audit switches), all 0 at boot:
+
+- mount_log: mount(2) (kind new/remount/bind/move/propagation, source,
+  fstype, flags), move_mount(2) and umount(2)
+- ptrace_log: attach-mode ptrace access (PTRACE_ATTACH/SEIZE,
+  /proc/<pid>/mem) and PTRACE_TRACEME, naming the target or tracer
+- settime_log: settimeofday, clock_settime and adjtimex ADJ_SETOFFSET
+- signal_log: a task about to be killed by a core-dump signal, with the
+  fault address for kernel-raised faults (call in get_signal())
+- forkfail_log: copy_process() failures (call in kernel_clone())
+
+Mount, ptrace and clock records are an audit trail and not rate
+limited; signal and fork records share a 10-per-5-seconds limit.
+chroot_harden also covers move_mount(2), so mounts made with the
+fsopen()/fsmount() API cannot be attached inside a chroot.
+
+Records written while another task's task_lock (or tasklist_lock) is
+held no longer look up the parent's executable (pexe="-"), so no two
+task locks nest. The core calls sit outside the RSBAC hunks in
+kernel/fork.c and kernel/signal.c.
+---
+ include/linux/gidfence.h     |  18 ++-
+ kernel/fork.c                |   5 +-
+ kernel/signal.c              |   2 +
+ security/gidfence/Makefile   |   2 +-
+ security/gidfence/audit.c    | 218 +++++++++++++++++++++++++++++++++++
+ security/gidfence/chroot.c   |  20 ++--
+ security/gidfence/gidfence.h |  22 ++++
+ security/gidfence/main.c     |   9 ++
+ security/gidfence/report.c   |  67 +++++++++--
+ 9 files changed, 340 insertions(+), 23 deletions(-)
+ create mode 100644 security/gidfence/audit.c
+
+diff --git a/include/linux/gidfence.h b/include/linux/gidfence.h
+index 9ab10d302..577e08d8c 100644
+--- a/include/linux/gidfence.h
++++ b/include/linux/gidfence.h
+@@ -1,7 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+- * gidfence entry points called from the VFS, for checks that no LSM hook
+- * can make (docs/SPEC.md sections 5 and 6).
++ * gidfence entry points called from the VFS, the signal code and fork, for
++ * checks and records no LSM hook can make (docs/SPEC.md sections 5, 6
++ * and 9).
+  *
+  * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
+  */
+@@ -10,6 +11,7 @@
+ 
+ #include <linux/mnt_idmapping.h>
+ #include <linux/path.h>
++#include <linux/signal_types.h>
+ 
+ #ifdef CONFIG_SECURITY_GIDFENCE
+ /*
+@@ -22,6 +24,10 @@ int gidfence_link_owner_check(vfsuid_t link_owner, bool mixed,
+ /* Called by set_fs_pwd() when the current task's working directory
+  * changes to @dir: chdir(), fchdir(), setns() into a mount namespace. */
+ void gidfence_chdir_record(const struct path *dir);
++/* Called by get_signal() before core-dump signal @sig kills the task. */
++void gidfence_fatal_signal(int sig, const kernel_siginfo_t *info);
++/* Called by kernel_clone() when copy_process() failed with @err. */
++void gidfence_fork_failed(long err);
+ #else
+ static inline int gidfence_link_owner_check(vfsuid_t link_owner, bool mixed,
+ 					    const struct path *target)
+@@ -32,6 +38,14 @@ static inline int gidfence_link_owner_check(vfsuid_t link_owner, bool mixed,
+ static inline void gidfence_chdir_record(const struct path *dir)
+ {
+ }
++
++static inline void gidfence_fatal_signal(int sig, const kernel_siginfo_t *info)
++{
++}
++
++static inline void gidfence_fork_failed(long err)
++{
++}
+ #endif
+ 
+ #endif /* _LINUX_GIDFENCE_H */
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 0c46d69fa..b170cccb2 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -42,6 +42,7 @@
+ #include <linux/mman.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/fs.h>
++#include <linux/gidfence.h>
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+ #include <linux/memblock.h>
+@@ -2633,8 +2634,10 @@ pid_t kernel_clone(struct kernel_clone_args *args)
+ 	p = copy_process(NULL, trace, NUMA_NO_NODE, args);
+ 	add_latent_entropy();
+ 
+-	if (IS_ERR(p))
++	if (IS_ERR(p)) {
++		gidfence_fork_failed(PTR_ERR(p));
+ 		return PTR_ERR(p);
++	}
+ 
+ 	/*
+ 	 * Do this prior waking up the new thread - the thread pointer
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 8fb8e03f3..7262e6405 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -22,6 +22,7 @@
+ #include <linux/sched/cputime.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
++#include <linux/gidfence.h>
+ #include <linux/mm.h>
+ #include <linux/proc_fs.h>
+ #include <linux/tty.h>
+@@ -3092,6 +3093,7 @@ bool get_signal(struct ksignal *ksig)
+ 		current->flags |= PF_SIGNALED;
+ 
+ 		if (sig_kernel_coredump(signr)) {
++			gidfence_fatal_signal(signr, &ksig->info);
+ 			if (print_fatal_signals)
+ 				print_fatal_signal(signr);
+ 			proc_coredump_connector(current);
+diff --git a/security/gidfence/Makefile b/security/gidfence/Makefile
+index 6f7492434..3cfcbcaf2 100644
+--- a/security/gidfence/Makefile
++++ b/security/gidfence/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_SECURITY_GIDFENCE) := gidfence.o
+-gidfence-y := main.o report.o net.o exec_trust.o exec_log.o paths.o chroot.o
++gidfence-y := main.o report.o net.o exec_trust.o exec_log.o paths.o chroot.o audit.o
+diff --git a/security/gidfence/audit.c b/security/gidfence/audit.c
+new file mode 100644
+index 000000000..7ab5efae4
+--- /dev/null
++++ b/security/gidfence/audit.c
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: audit records for mounts, ptrace, clock changes, fatal
++ * signals and failed forks (docs/SPEC.md section 9).
++ *
++ * Every switch is 0 at boot. A record is written when a request has
++ * passed gidfence's own checks; a later step (another LSM, the filesystem)
++ * may still refuse it. Mount, ptrace and clock records are an audit trail
++ * and not rate limited; signal and fork records share one rate limit.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ *
++ * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
++ * 4.9.24), used as a reference only; no grsecurity code is included.
++ */
++#include <linux/fs.h>
++#include <linux/gidfence.h>
++#include <linux/mount.h>
++#include <linux/ptrace.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/signal.h>
++#include <linux/slab.h>
++#include <linux/time64.h>
++#include <uapi/linux/mount.h>
++
++#include "gidfence.h"
++
++struct gf_mount_text {
++	char raw[PATH_MAX];
++	char target[GF_DETAIL];
++	char source[GF_SOURCE_TEXT];
++	char fstype[48];
++	char head[GF_DETAIL + GF_SOURCE_TEXT + 128];
++};
++
++/* What a mount(2) call with @flags does, as one word. */
++static const char *gf_mount_kind(unsigned long flags)
++{
++	if (flags & MS_REMOUNT)
++		return (flags & MS_BIND) ? "bind-remount" : "remount";
++	if (flags & MS_BIND)
++		return "bind";
++	if (flags & MS_MOVE)
++		return "move";
++	if (flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE))
++		return "propagation";
++	return "new";
++}
++
++/* Called by gf_sb_mount() once the chroot rules let the mount through. */
++void gf_audit_mount(const char *dev_name, const struct path *path,
++		    const char *type, unsigned long flags)
++{
++	struct gf_mount_text *t;
++
++	if (!READ_ONCE(gf_config.mount_log))
++		return;
++	t = kmalloc(sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return;
++	gf_quote_path(t->target, sizeof(t->target), "path", path, t->raw);
++	gf_quote(t->source, sizeof(t->source), "source", dev_name);
++	gf_quote(t->fstype, sizeof(t->fstype), "fstype", type);
++	snprintf(t->head, sizeof(t->head), "action=mount kind=%s %s %s %s flags=0x%lx",
++		 gf_mount_kind(flags), t->target, t->source, t->fstype, flags);
++	gf_event(t->head, 0, NULL);
++	kfree(t);
++}
++
++/*
++ * move_mount(2) attaches mounts made with the fsopen()/fsmount() API, so
++ * the chroot rule for mount(2) applies to it too.
++ */
++int gf_move_mount(const struct path *from_path, const struct path *to_path)
++{
++	struct gf_mount_text *t;
++	int err = gf_chroot_gate("move_mount", "chroot-mount");
++
++	if (err || !READ_ONCE(gf_config.mount_log))
++		return err;
++	t = kmalloc(sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return 0;
++	gf_quote_path(t->target, sizeof(t->target), "path", to_path, t->raw);
++	gf_quote_path(t->source, sizeof(t->source), "source", from_path, t->raw);
++	snprintf(t->head, sizeof(t->head), "action=mount kind=move-mount %s %s",
++		 t->target, t->source);
++	gf_event(t->head, 0, NULL);
++	kfree(t);
++	return 0;
++}
++
++int gf_sb_umount(struct vfsmount *mnt, int flags)
++{
++	struct path path = { .mnt = mnt, .dentry = mnt->mnt_root };
++	struct gf_mount_text *t;
++
++	if (!READ_ONCE(gf_config.mount_log))
++		return 0;
++	t = kmalloc(sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return 0;
++	gf_quote_path(t->target, sizeof(t->target), "path", &path, t->raw);
++	snprintf(t->head, sizeof(t->head), "action=umount %s flags=0x%x",
++		 t->target, flags);
++	gf_event(t->head, 0, NULL);
++	kfree(t);
++	return 0;
++}
++
++/* `@role_pid=N @role_comm="..." @role_uid=N` for @task into @out. */
++static void gf_task_pairs(char *out, size_t size, const char *role,
++			  struct task_struct *task)
++{
++	char comm[TASK_COMM_LEN], quoted[2 * TASK_COMM_LEN + 16], key[24];
++	uid_t uid;
++
++	get_task_comm(comm, task);
++	snprintf(key, sizeof(key), "%s_comm", role);
++	gf_quote(quoted, sizeof(quoted), key, comm);
++	rcu_read_lock();
++	uid = from_kuid(&init_user_ns, __task_cred(task)->uid);
++	rcu_read_unlock();
++	snprintf(out, size, "%s_pid=%d %s %s_uid=%u", role, task_tgid_nr(task),
++		 quoted, role, uid);
++}
++
++/*
++ * Called by gf_ptrace_access_check() with @child's task_lock held, once the
++ * chroot rule passed. Only attach-mode access is recorded (PTRACE_ATTACH,
++ * PTRACE_SEIZE, /proc/<pid>/mem): read-mode checks run for every ps(1).
++ */
++void gf_audit_ptrace(struct task_struct *child, unsigned int mode)
++{
++	char head[160], pairs[128];
++
++	if (!READ_ONCE(gf_config.ptrace_log) || !(mode & PTRACE_MODE_ATTACH) ||
++	    (mode & PTRACE_MODE_NOAUDIT))
++		return;
++	gf_task_pairs(pairs, sizeof(pairs), "target", child);
++	snprintf(head, sizeof(head), "action=ptrace kind=attach %s", pairs);
++	gf_event(head, GF_EV_ATOMIC, child);
++}
++
++/* PTRACE_TRACEME: called under tasklist_lock with interrupts off. */
++int gf_ptrace_traceme(struct task_struct *parent)
++{
++	char head[160], pairs[128];
++
++	if (!READ_ONCE(gf_config.ptrace_log))
++		return 0;
++	gf_task_pairs(pairs, sizeof(pairs), "tracer", parent);
++	snprintf(head, sizeof(head), "action=ptrace kind=traceme %s", pairs);
++	gf_event(head, GF_EV_ATOMIC, parent);
++	return 0;
++}
++
++/*
++ * settimeofday(2), clock_settime(2) on CLOCK_REALTIME and adjtimex(2) with
++ * ADJ_SETOFFSET; the capability LSM has already admitted the caller.
++ */
++int gf_settime(const struct timespec64 *ts, const struct timezone *tz)
++{
++	char head[128];
++	int used = 0;
++
++	if (!READ_ONCE(gf_config.settime_log))
++		return 0;
++	used = scnprintf(head, sizeof(head), "action=settime");
++	if (ts)
++		used += scnprintf(head + used, sizeof(head) - used, " sec=%lld nsec=%ld",
++				  (long long)ts->tv_sec, ts->tv_nsec);
++	if (tz)
++		scnprintf(head + used, sizeof(head) - used, " tz_minuteswest=%d",
++			  tz->tz_minuteswest);
++	gf_event(head, 0, NULL);
++	return 0;
++}
++
++/*
++ * Called from get_signal() (kernel/signal.c) when @sig, whose default
++ * action dumps core, is about to kill the current task. Faults the kernel
++ * raised itself (si_code > 0) carry the faulting address.
++ */
++void gidfence_fatal_signal(int sig, const kernel_siginfo_t *info)
++{
++	char head[96];
++	bool fault;
++
++	if (!READ_ONCE(gf_config.signal_log))
++		return;
++	fault = info && info->si_code > 0 &&
++		(sig == SIGSEGV || sig == SIGBUS || sig == SIGILL ||
++		 sig == SIGFPE || sig == SIGTRAP);
++	if (fault)
++		snprintf(head, sizeof(head), "action=signal sig=%d code=%d addr=0x%lx",
++			 sig, info->si_code, (unsigned long)info->si_addr);
++	else
++		snprintf(head, sizeof(head), "action=signal sig=%d code=%d", sig,
++			 info ? info->si_code : 0);
++	gf_event(head, GF_EV_LIMITED, NULL);
++}
++
++/*
++ * Called from kernel_clone() (kernel/fork.c) when copy_process() failed
++ * with @err. A pending signal restarting the call is not a failure.
++ */
++void gidfence_fork_failed(long err)
++{
++	char head[48];
++
++	if (!READ_ONCE(gf_config.forkfail_log) || err == -ERESTARTNOINTR)
++		return;
++	snprintf(head, sizeof(head), "action=forkfail err=%ld", err);
++	gf_event(head, GF_EV_LIMITED, NULL);
++}
+diff --git a/security/gidfence/chroot.c b/security/gidfence/chroot.c
+index f68c58f40..db5da3bdf 100644
+--- a/security/gidfence/chroot.c
++++ b/security/gidfence/chroot.c
+@@ -88,7 +88,7 @@ static bool gf_chrooted(struct task_struct *locked)
+ }
+ 
+ /* -EPERM and a record when hardening is on and the caller is chrooted. */
+-static int gf_chroot_gate(const char *op, const char *reason)
++int gf_chroot_gate(const char *op, const char *reason)
+ {
+ 	if (!READ_ONCE(gf_config.chroot_harden) || !gf_chrooted(NULL))
+ 		return 0;
+@@ -99,7 +99,11 @@ static int gf_chroot_gate(const char *op, const char *reason)
+ int gf_sb_mount(const char *dev_name, const struct path *path,
+ 		const char *type, unsigned long flags, void *data)
+ {
+-	return gf_chroot_gate("mount", "chroot-mount");
++	int err = gf_chroot_gate("mount", "chroot-mount");
++
++	if (!err)
++		gf_audit_mount(dev_name, path, type, flags);
++	return err;
+ }
+ 
+ int gf_sb_pivotroot(const struct path *old_path, const struct path *new_path)
+@@ -155,11 +159,13 @@ int gf_task_kill(struct task_struct *p, struct kernel_siginfo *info, int sig,
+ /* Called by __ptrace_may_access() with @child's task_lock held. */
+ int gf_ptrace_access_check(struct task_struct *child, unsigned int mode)
+ {
+-	if (!READ_ONCE(gf_config.chroot_harden) ||
+-	    !gf_root_differs(child, true) || !gf_chrooted(child))
+-		return 0;
+-	gf_deny_locked("ptrace", "chroot-ptrace", child);
+-	return -EPERM;
++	if (READ_ONCE(gf_config.chroot_harden) &&
++	    gf_root_differs(child, true) && gf_chrooted(child)) {
++		gf_deny_locked("ptrace", "chroot-ptrace", child);
++		return -EPERM;
++	}
++	gf_audit_ptrace(child, mode);
++	return 0;
+ }
+ 
+ int gf_capable(const struct cred *cred, struct user_namespace *ns, int cap,
+diff --git a/security/gidfence/gidfence.h b/security/gidfence/gidfence.h
+index 445b7ffca..4bc7e659f 100644
+--- a/security/gidfence/gidfence.h
++++ b/security/gidfence/gidfence.h
+@@ -25,6 +25,7 @@
+ #define GF_DETAIL	240	/* event-specific pair, e.g. path="..." */
+ #define GF_ARGV_TEXT	280	/* escaped argument list */
+ #define GF_EXE_TEXT	120	/* escaped exe/pexe path */
++#define GF_SOURCE_TEXT	128	/* mount source="..." */
+ 
+ /* Values of /proc/sys/kernel/gidfence/<name>; see docs/SPEC.md. */
+ struct gf_config {
+@@ -40,6 +41,11 @@ struct gf_config {
+ 	int chdir_log;		/* 0/1: log chdir for tasks exec_log selects */
+ 	int procnet_gid;
+ 	int chroot_harden;
++	int mount_log;		/* 0/1: mount, move_mount, umount */
++	int ptrace_log;		/* 0/1: attach-mode ptrace, PTRACE_TRACEME */
++	int settime_log;	/* 0/1: clock and timezone changes */
++	int signal_log;		/* 0/1: tasks killed by a core-dump signal */
++	int forkfail_log;	/* 0/1: fork/clone failures */
+ 	int locked;
+ };
+ 
+@@ -66,6 +72,21 @@ void gf_record(const char *action, const struct path *path, const char *argv);
+ size_t gf_escape(char *dst, size_t size, const char *src, size_t len,
+ 		 unsigned int flags);
+ char *gf_path_text(const struct path *path, char *buf, int len);
++void gf_quote(char *dst, size_t size, const char *key, const char *src);
++void gf_quote_path(char *dst, size_t size, const char *key,
++		   const struct path *path, char *raw);
++#define GF_EV_LIMITED	0x1	/* rate limited, KERN_NOTICE */
++#define GF_EV_ATOMIC	0x2	/* caller may not sleep */
++void gf_event(const char *head, unsigned int flags, struct task_struct *locked);
++
++/* audit.c */
++void gf_audit_mount(const char *dev_name, const struct path *path,
++		    const char *type, unsigned long flags);
++int gf_move_mount(const struct path *from_path, const struct path *to_path);
++int gf_sb_umount(struct vfsmount *mnt, int flags);
++void gf_audit_ptrace(struct task_struct *child, unsigned int mode);
++int gf_ptrace_traceme(struct task_struct *parent);
++int gf_settime(const struct timespec64 *ts, const struct timezone *tz);
+ 
+ /* net.c */
+ int gf_socket_create(int family, int type, int protocol, int kern);
+@@ -90,6 +111,7 @@ int gf_bprm_creds_for_exec(struct linux_binprm *bprm);
+ int gf_file_open(struct file *file);
+ 
+ /* chroot.c */
++int gf_chroot_gate(const char *op, const char *reason);
+ int gf_sb_mount(const char *dev_name, const struct path *path,
+ 		const char *type, unsigned long flags, void *data);
+ int gf_sb_pivotroot(const struct path *old_path, const struct path *new_path);
+diff --git a/security/gidfence/main.c b/security/gidfence/main.c
+index ca7875624..bad6747bd 100644
+--- a/security/gidfence/main.c
++++ b/security/gidfence/main.c
+@@ -84,6 +84,11 @@ static const struct ctl_table gf_sysctl_table[] = {
+ 	GF_SETTING(chdir_log,       SYSCTL_ZERO,   SYSCTL_ONE),
+ 	GF_SETTING(procnet_gid,     &gf_minus_one, SYSCTL_INT_MAX),
+ 	GF_SETTING(chroot_harden,   SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(mount_log,       SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(ptrace_log,      SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(settime_log,     SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(signal_log,      SYSCTL_ZERO,   SYSCTL_ONE),
++	GF_SETTING(forkfail_log,    SYSCTL_ZERO,   SYSCTL_ONE),
+ 	GF_SETTING(locked,          SYSCTL_ZERO,   SYSCTL_ONE),
+ };
+ 
+@@ -105,11 +110,15 @@ static struct security_hook_list gf_hooks[] __ro_after_init = {
+ 	LSM_HOOK_INIT(file_open, gf_file_open),
+ 	LSM_HOOK_INIT(sb_mount, gf_sb_mount),
+ 	LSM_HOOK_INIT(sb_pivotroot, gf_sb_pivotroot),
++	LSM_HOOK_INIT(move_mount, gf_move_mount),
++	LSM_HOOK_INIT(sb_umount, gf_sb_umount),
+ 	LSM_HOOK_INIT(path_chroot, gf_path_chroot),
+ 	LSM_HOOK_INIT(path_mknod, gf_path_mknod),
+ 	LSM_HOOK_INIT(path_chmod, gf_path_chmod),
+ 	LSM_HOOK_INIT(task_kill, gf_task_kill),
+ 	LSM_HOOK_INIT(ptrace_access_check, gf_ptrace_access_check),
++	LSM_HOOK_INIT(ptrace_traceme, gf_ptrace_traceme),
++	LSM_HOOK_INIT(settime, gf_settime),
+ 	LSM_HOOK_INIT(capable, gf_capable),
+ };
+ 
+diff --git a/security/gidfence/report.c b/security/gidfence/report.c
+index aa7aaab48..b0e84be96 100644
+--- a/security/gidfence/report.c
++++ b/security/gidfence/report.c
+@@ -111,8 +111,9 @@ struct gf_buffers {
+  * @head already holds the event-specific pairs, without a trailing space.
+  * Denials can come from hooks that may not sleep (task_kill under RCU,
+  * ptrace_access_check under the target's task_lock), so they pass
+- * GFP_NOWAIT; @locked names a task whose task_lock the caller holds, whose
+- * executable is then not looked up.
++ * GFP_NOWAIT; @locked names a task whose task_lock the caller holds (or,
++ * for PTRACE_TRACEME, the tracer while tasklist_lock is held): the parent's
++ * executable is then not looked up and the record says pexe="-".
+  */
+ static void gf_emit(const char *level, const char *head, gfp_t gfp,
+ 		    struct task_struct *locked)
+@@ -136,7 +137,8 @@ static void gf_emit(const char *level, const char *head, gfp_t gfp,
+ 	pcred = get_task_cred(parent);
+ 	get_task_comm(comm, parent);
+ 	gf_escape(b->pcomm, sizeof(b->pcomm), comm, strlen(comm), 0);
+-	if (parent == locked)
++	/* looking it up takes the parent's task_lock: not beside another one */
++	if (locked)
+ 		strscpy(b->pexe, "-", sizeof(b->pexe));
+ 	else
+ 		gf_exe_text(parent, b->pexe, sizeof(b->pexe), b->scratch);
+@@ -189,15 +191,33 @@ struct gf_path_text {
+ 	char head[GF_DETAIL + GF_ARGV_TEXT + 32];
+ };
+ 
+-/* `path="<escaped>"` into @t->quoted, capped to fit a record. */
+-static void gf_quote_path(struct gf_path_text *t, const struct path *path)
++/*
++ * `@key="<escaped @src>"` into @dst; "-" for a NULL @src. The escaped text
++ * is cut to fit, the closing quote always stays.
++ */
++void gf_quote(char *dst, size_t size, const char *key, const char *src)
+ {
+-	char *p = gf_path_text(path, t->raw, sizeof(t->raw));
++	size_t used;
+ 
+-	strscpy(t->quoted, "path=\"", sizeof(t->quoted));
+-	gf_escape(t->quoted + 6, sizeof(t->quoted) - 8, p ? p : "-",
+-		  p ? strlen(p) : 1, 0);
+-	strlcat(t->quoted, "\"", sizeof(t->quoted));
++	if (size < 4)
++		return;
++	used = scnprintf(dst, size, "%s=\"", key);
++	if (used + 2 >= size) {
++		dst[0] = '\0';
++		return;
++	}
++	if (!src)
++		src = "-";
++	used += gf_escape(dst + used, size - used - 1, src, strlen(src), 0);
++	dst[used++] = '"';
++	dst[used] = '\0';
++}
++
++/* `@key="<escaped path>"` into @dst; @raw (PATH_MAX bytes) is scratch. */
++void gf_quote_path(char *dst, size_t size, const char *key,
++		   const struct path *path, char *raw)
++{
++	gf_quote(dst, size, key, gf_path_text(path, raw, PATH_MAX));
+ }
+ 
+ void gf_deny_path(const char *op, const char *reason, const struct path *path)
+@@ -212,7 +232,7 @@ void gf_deny_path(const char *op, const char *reason, const struct path *path)
+ 		gf_deny(op, reason, NULL);
+ 		return;
+ 	}
+-	gf_quote_path(t, path);
++	gf_quote_path(t->quoted, sizeof(t->quoted), "path", path, t->raw);
+ 	snprintf(t->head, sizeof(t->head), "action=deny op=%s reason=%s %s",
+ 		 op, reason, t->quoted);
+ 	gf_emit(KERN_ALERT, t->head, GFP_NOWAIT, NULL);
+@@ -229,10 +249,33 @@ void gf_record(const char *action, const struct path *path, const char *argv)
+ 
+ 	if (!t)
+ 		return;
+-	gf_quote_path(t, path);
++	gf_quote_path(t->quoted, sizeof(t->quoted), "path", path, t->raw);
+ 	snprintf(t->head, sizeof(t->head), "action=%s %s%s%s%s", action,
+ 		 t->quoted, argv ? " argv=\"" : "", argv ? argv : "",
+ 		 argv ? "\"" : "");
+ 	gf_emit(KERN_INFO, t->head, GFP_KERNEL, NULL);
+ 	kfree(t);
+ }
++
++/*
++ * Audit records beside exec and chdir (mount, ptrace, settime, signal,
++ * forkfail, admin). @head holds the event's own pairs, starting with
++ * action=. GF_EV_LIMITED: shares a rate limit of 10 records per 5 seconds
++ * with the other limited events (fatal signals and failed forks can come
++ * in floods) and logs at KERN_NOTICE; otherwise KERN_INFO, unlimited.
++ * GF_EV_ATOMIC: the caller may not sleep. @locked as for gf_deny_locked().
++ */
++static DEFINE_RATELIMIT_STATE(gf_event_limit, 5 * HZ, 10);
++
++void gf_event(const char *head, unsigned int flags, struct task_struct *locked)
++{
++	gfp_t gfp = (flags & GF_EV_ATOMIC) ? GFP_NOWAIT : GFP_KERNEL;
++
++	if (flags & GF_EV_LIMITED) {
++		if (!__ratelimit(&gf_event_limit))
++			return;
++		gf_emit(KERN_NOTICE, head, gfp, locked);
++		return;
++	}
++	gf_emit(KERN_INFO, head, gfp, locked);
++}
+-- 
+2.98.0
+
