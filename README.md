@@ -320,6 +320,6 @@ way out of chroot hardening) and most of what is listed under
 
 ## License
 
-GPL-2.0-only, like the kernel it patches.
+GPL-2.0-only, like the kernel it patches. The full text is in [LICENSE](LICENSE).
 
 Author: Jeremy Anderson · [dcos.net](https://dcos.net/)
