@@ -1,0 +1,544 @@
+From: Jeremy Anderson <info@dcos.net>
+Date: Mon, 28 Dec 2026 20:00:00 -0500
+Subject: [PATCH 6/6] gidfence: keep group restrictions, check sends, mark
+ chrooted tasks
+
+Three gaps in 0.0.2, found by an independent review:
+
+- Restrictions looked at the caller's present groups only. The owner of a
+  user namespace may change groups inside it, so a restricted user with a
+  subordinate GID range could leave the group. The first change of groups
+  in a user namespace now keeps the earlier groups in the credentials, and
+  the restricting controls count them. Groups that grant something
+  (procnet_gid, user_isolation_gid, exec_trust_mode=2) go by present
+  membership.
+- net_out_gid covered connect() alone. Sending to a named address (UDP,
+  raw sockets, TCP Fast Open) and SCTP's own ways to connect are now
+  checked too. Netlink sends stay allowed: they reach the local kernel only.
+- chroot_harden compared the caller's root with that of its PID namespace's
+  init, which says nothing about a task that is that init. Tasks started by
+  a chrooted task are now marked and stay chrooted, and setns() into a
+  mount namespace is refused from a chroot.
+
+Thanks to the reviewer for the careful report.
+---
+  fs/namespace.c                  |   5 ++
+  include/linux/gidfence.h        |  11 +++-
+  security/gidfence/Makefile      |   2 +-
+  security/gidfence/admin.c       |   9 +--
+  security/gidfence/chroot.c      |  33 +++++++++-
+  security/gidfence/creds.c | 100 +++++++++++++++++++++++++++++++
+  security/gidfence/exec_trust.c  |   4 +-
+  security/gidfence/gidfence.h    |  40 ++++++++++++-
+  security/gidfence/main.c        |   7 +++
+  security/gidfence/net.c         |  43 ++++++++++++-
+  security/gidfence/paths.c       |   2 +-
+  security/gidfence/procs.c       |   2 +-
+ 12 files changed, 240 insertions(+), 18 deletions(-)
+
+diff --git a/fs/namespace.c b/fs/namespace.c
+index 3a4f9df..af54c8a 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -8,6 +8,7 @@
+  * Heavily rewritten.
+  */
+ 
++#include <linux/gidfence.h>
+ #include <linux/syscalls.h>
+ #include <linux/export.h>
+ #include <linux/capability.h>
+@@ -6404,6 +6405,10 @@ static int mntns_install(struct nsset *nsset, struct ns_common *ns)
+ 	if (current->fs->users != 1)
+ 		return -EINVAL;
+ 
++	err = gidfence_mntns_enter();
++	if (err)
++		return err;
++
+ 	get_mnt_ns(mnt_ns);
+ 	old_mnt_ns = nsproxy->mnt_ns;
+ 	nsproxy->mnt_ns = mnt_ns;
+diff --git a/include/linux/gidfence.h b/include/linux/gidfence.h
+index 82539c6..ef17652 100644
+--- a/include/linux/gidfence.h
++++ b/include/linux/gidfence.h
+@@ -2,13 +2,14 @@
+ /*
+  * gidfence entry points called from the VFS, the signal code and fork, for
+  * checks and records no LSM hook can make (docs/SPEC.md sections 5, 6,
+- * 9 and 11).
++ * 8, 9 and 11).
+  *
+  * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
+  */
+ #ifndef _LINUX_GIDFENCE_H
+ #define _LINUX_GIDFENCE_H
+ 
++#include <linux/cred.h>
+ #include <linux/mnt_idmapping.h>
+ #include <linux/path.h>
+ #include <linux/signal_types.h>
+@@ -32,6 +33,9 @@ void gidfence_fatal_signal(int sig, const kernel_siginfo_t *info);
+ void gidfence_fork_failed(long err);
+ /* Called by procfs: may the current task see process @task in /proc? */
+ bool gidfence_proc_visible(struct task_struct *task);
++/* Called by mntns_install(): may the current task setns() into a mount
++ * namespace? Returns 0 or -EPERM. */
++int gidfence_mntns_enter(void);
+ #else
+ static inline int gidfence_link_owner_check(vfsuid_t link_owner, bool mixed,
+ 					    const struct path *target)
+@@ -55,6 +59,11 @@ static inline bool gidfence_proc_visible(struct task_struct *task)
+ {
+ 	return true;
+ }
++
++static inline int gidfence_mntns_enter(void)
++{
++	return 0;
++}
+ #endif
+ 
+ #endif /* _LINUX_GIDFENCE_H */
+diff --git a/security/gidfence/Makefile b/security/gidfence/Makefile
+index 7d23a7e..6b7308d 100644
+--- a/security/gidfence/Makefile
++++ b/security/gidfence/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_SECURITY_GIDFENCE) := gidfence.o
+-gidfence-y := main.o report.o net.o exec_trust.o exec_log.o paths.o chroot.o audit.o admin.o procs.o
++gidfence-y := main.o report.o net.o exec_trust.o exec_log.o paths.o chroot.o audit.o admin.o procs.o creds.o
+diff --git a/security/gidfence/admin.c b/security/gidfence/admin.c
+index a751b7b..b75dfa9 100644
+--- a/security/gidfence/admin.c
++++ b/security/gidfence/admin.c
+@@ -48,6 +48,7 @@
+ #define GF_CMD_MAX		512
+ 
+ struct lsm_blob_sizes gf_blob_sizes __ro_after_init = {
++	.lbs_cred = 2 * sizeof(void *),	/* struct gf_cred, creds.c */
+ 	.lbs_task = sizeof(struct gf_task),
+ };
+ 
+@@ -64,11 +65,6 @@ static DEFINE_MUTEX(gf_admin_mutex);
+ /* Sessions carry the generation they started in; logout moves it on. */
+ static atomic64_t gf_admin_gen = ATOMIC64_INIT(1);
+ 
+-static struct gf_task *gf_task_of(struct task_struct *task)
+-{
+-	return task->security + gf_blob_sizes.lbs_task;
+-}
+-
+ bool gf_is_admin(void)
+ {
+ 	const struct gf_task *t = gf_task_of(current);
+@@ -77,10 +73,11 @@ bool gf_is_admin(void)
+ 	       time_before64(get_jiffies_64(), t->admin_until);
+ }
+ 
+-/* A new task starts with its creator's session, if any. */
++/* A new task starts with its creator's session and chroot state. */
+ int gf_task_alloc(struct task_struct *task, u64 clone_flags)
+ {
+ 	*gf_task_of(task) = *gf_task_of(current);
++	gf_task_of(task)->chrooted = gf_chroot_inherited();
+ 	return 0;
+ }
+ 
+diff --git a/security/gidfence/chroot.c b/security/gidfence/chroot.c
+index db5da3b..3f1dd8f 100644
+--- a/security/gidfence/chroot.c
++++ b/security/gidfence/chroot.c
+@@ -4,8 +4,10 @@
+  *
+  * A task is chrooted when its root differs from the root of its PID
+  * namespace's init; a container that pivoted into its own root is
+- * therefore not chrooted, but a chroot inside it is. Every hook returns
+- * at once while chroot_harden is 0.
++ * therefore not chrooted, but a chroot inside it is. That comparison says
++ * nothing about a task that is itself the init of a new PID namespace, so
++ * the tasks a chrooted task starts are marked and stay chrooted for good.
++ * Every hook returns at once while chroot_harden is 0.
+  *
+  * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
+  *
+@@ -14,6 +16,8 @@
+  */
+ #include <linux/capability.h>
+ #include <linux/fs_struct.h>
++#include <linux/gidfence.h>
++#include <linux/mnt_namespace.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+@@ -73,6 +77,9 @@ static bool gf_chrooted(struct task_struct *locked)
+ 	struct task_struct *init;
+ 	bool chrooted;
+ 
++	if (gf_task_of(current)->chrooted)
++		return true;
++
+ 	rcu_read_lock();
+ 	init = task_active_pid_ns(current)->child_reaper;
+ 	if (!init || init == current) {
+@@ -87,6 +94,28 @@ static bool gf_chrooted(struct task_struct *locked)
+ 	return chrooted;
+ }
+ 
++/*
++ * Whether a task the current one starts is chrooted for good. Entering a
++ * container's namespaces also leaves a root unlike init's; there the root is
++ * the root of the mount namespace, which current_chrooted() tells apart.
++ * Kept up to date while chroot_harden is 0, for when it is switched on.
++ */
++bool gf_chroot_inherited(void)
++{
++	if (gf_task_of(current)->chrooted)
++		return true;
++	return gf_chrooted(NULL) && current_chrooted();
++}
++
++/* setns() into a mount namespace moves the caller to that namespace's root. */
++int gidfence_mntns_enter(void)
++{
++	if (!READ_ONCE(gf_config.chroot_harden) || !gf_chroot_inherited())
++		return 0;
++	gf_deny("setns", "chroot-setns", NULL);
++	return -EPERM;
++}
++
+ /* -EPERM and a record when hardening is on and the caller is chrooted. */
+ int gf_chroot_gate(const char *op, const char *reason)
+ {
+diff --git a/security/gidfence/creds.c b/security/gidfence/creds.c
+new file mode 100644
+index 0000000..e969d87
+--- /dev/null
++++ b/security/gidfence/creds.c
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * gidfence: group membership that cannot be given up (docs/SPEC.md
++ * section 1).
++ *
++ * Restrictions follow group membership, so a task must not be able to shed
++ * a group by itself. Outside a user namespace that takes CAP_SETGID over
++ * the whole system. Inside one the owner of the namespace has it, so the
++ * first change of groups made there keeps a reference to the groups held
++ * before it, and gf_member() goes on counting them. The record lives in the
++ * credentials: children, execve() and nested namespaces inherit it, and
++ * nothing removes it. It names groups, not settings, so it also holds for
++ * a group that is given a rule later.
++ *
++ * Found by an independent review of GidFence 0.0.2.
++ *
++ * Copyright (C) 2026 Jeremy Anderson <info@dcos.net>
++ */
++#include <linux/cred.h>
++#include <linux/lsm_hooks.h>
++#include <linux/user_namespace.h>
++
++#include "gidfence.h"
++
++/* Credential blob: groups held before the first change in a user namespace. */
++struct gf_cred {
++	struct group_info *groups;	/* NULL: nothing recorded */
++	kgid_t fsgid;
++};
++
++static_assert(sizeof(struct gf_cred) <= 2 * sizeof(void *));
++
++static struct gf_cred *gf_cred_of(const struct cred *cred)
++{
++	return cred->security + gf_blob_sizes.lbs_cred;
++}
++
++static void gf_cred_copy(struct cred *new, const struct cred *old)
++{
++	struct gf_cred *to = gf_cred_of(new);
++
++	*to = *gf_cred_of(old);
++	if (to->groups)
++		get_group_info(to->groups);
++}
++
++int gf_cred_prepare(struct cred *new, const struct cred *old, gfp_t gfp)
++{
++	gf_cred_copy(new, old);
++	return 0;
++}
++
++void gf_cred_transfer(struct cred *new, const struct cred *old)
++{
++	struct group_info *had = gf_cred_of(new)->groups;
++
++	gf_cred_copy(new, old);
++	if (had)
++		put_group_info(had);
++}
++
++void gf_cred_free(struct cred *cred)
++{
++	struct gf_cred *c = gf_cred_of(cred);
++
++	if (c->groups)
++		put_group_info(c->groups);
++	c->groups = NULL;
++}
++
++static void gf_keep_groups(struct cred *new, const struct cred *old)
++{
++	struct gf_cred *c = gf_cred_of(new);
++
++	if (new->user_ns == &init_user_ns || c->groups)
++		return;
++	c->groups = get_group_info(old->group_info);
++	c->fsgid = old->fsgid;
++}
++
++int gf_task_fix_setgroups(struct cred *new, const struct cred *old)
++{
++	gf_keep_groups(new, old);
++	return 0;
++}
++
++int gf_task_fix_setgid(struct cred *new, const struct cred *old, int flags)
++{
++	gf_keep_groups(new, old);
++	return 0;
++}
++
++/* True when the current task held @kgid before it changed its groups. */
++bool gf_held_before(kgid_t kgid)
++{
++	const struct gf_cred *c = gf_cred_of(current_cred());
++
++	return c->groups &&
++	       (gid_eq(kgid, c->fsgid) || groups_search(c->groups, kgid));
++}
+diff --git a/security/gidfence/exec_trust.c b/security/gidfence/exec_trust.c
+index 62b7580..51f0741 100644
+--- a/security/gidfence/exec_trust.c
++++ b/security/gidfence/exec_trust.c
+@@ -55,11 +55,11 @@ static const char *gf_dir_verdict(struct mnt_idmap *idmap,
+ static int gf_rule_for_caller(void)
+ {
+ 	int mode = READ_ONCE(gf_config.exec_trust_mode);
+-	bool member = gf_member(READ_ONCE(gf_config.exec_trust_gid));
++	int gid = READ_ONCE(gf_config.exec_trust_gid);
+ 
+ 	if (uid_eq(current_uid(), GLOBAL_ROOT_UID))
+ 		return -1;
+-	if ((mode == 1 && member) || (mode == 2 && !member))
++	if ((mode == 1 && gf_member(gid)) || (mode == 2 && !gf_member_now(gid)))
+ 		return GF_ROOT_DIRS;
+ 	if (READ_ONCE(gf_config.exec_owner_dirs))
+ 		return GF_ROOT_OR_OWN_DIRS;
+diff --git a/security/gidfence/gidfence.h b/security/gidfence/gidfence.h
+index e7cbdfe..636024c 100644
+--- a/security/gidfence/gidfence.h
++++ b/security/gidfence/gidfence.h
+@@ -12,7 +12,9 @@
+ 
+ #include <linux/binfmts.h>
+ #include <linux/cred.h>
++#include <linux/lsm_hooks.h>
+ #include <linux/net.h>
++#include <linux/sched.h>
+ #include <linux/uidgid.h>
+ 
+ #define GF_OFF (-1)
+@@ -58,10 +60,29 @@ extern bool gf_enabled;
+ struct gf_task {
+ 	u64 admin_gen;		/* generation the session started in; 0 none */
+ 	u64 admin_until;	/* jiffies64 when it ends */
++	bool chrooted;		/* started by a chrooted task, see chroot.c */
+ };
+ 
+-/* True when @gid is set (not GF_OFF) and the current task belongs to it. */
+-static inline bool gf_member(int gid)
++extern struct lsm_blob_sizes gf_blob_sizes;
++
++static inline struct gf_task *gf_task_of(struct task_struct *task)
++{
++	return task->security + gf_blob_sizes.lbs_task;
++}
++
++/* creds.c */
++int gf_cred_prepare(struct cred *new, const struct cred *old, gfp_t gfp);
++void gf_cred_transfer(struct cred *new, const struct cred *old);
++void gf_cred_free(struct cred *cred);
++int gf_task_fix_setgroups(struct cred *new, const struct cred *old);
++int gf_task_fix_setgid(struct cred *new, const struct cred *old, int flags);
++bool gf_held_before(kgid_t kgid);
++
++/*
++ * True when @gid is set (not GF_OFF) and the current task belongs to it now.
++ * For groups that grant something: a group given up grants nothing.
++ */
++static inline bool gf_member_now(int gid)
+ {
+ 	kgid_t kgid;
+ 
+@@ -71,6 +92,16 @@ static inline bool gf_member(int gid)
+ 	return gid_valid(kgid) && in_group_p(kgid);
+ }
+ 
++/*
++ * The same for groups that restrict: a group given up inside a user
++ * namespace still counts.
++ */
++static inline bool gf_member(int gid)
++{
++	return gf_member_now(gid) ||
++	       (gid >= 0 && gf_held_before(make_kgid(&init_user_ns, gid)));
++}
++
+ /* report.c */
+ void gf_deny(const char *op, const char *reason, const char *detail);
+ void gf_deny_locked(const char *op, const char *reason,
+@@ -102,6 +133,9 @@ int gf_socket_create(int family, int type, int protocol, int kern);
+ int gf_socket_bind(struct socket *sock, struct sockaddr *address, int addrlen);
+ int gf_socket_connect(struct socket *sock, struct sockaddr *address,
+ 		      int addrlen);
++int gf_socket_sendmsg(struct socket *sock, struct msghdr *msg, int size);
++int gf_sctp_bind_connect(struct sock *sk, int optname,
++			 struct sockaddr *address, int addrlen);
+ int gf_socket_listen(struct socket *sock, int backlog);
+ int gf_socket_accept(struct socket *sock, struct socket *newsock);
+ 
+@@ -120,11 +154,11 @@ int gf_bprm_creds_for_exec(struct linux_binprm *bprm);
+ int gf_file_open(struct file *file);
+ 
+ /* admin.c */
+-extern struct lsm_blob_sizes gf_blob_sizes;
+ bool gf_is_admin(void);
+ int gf_task_alloc(struct task_struct *task, u64 clone_flags);
+ 
+ /* chroot.c */
++bool gf_chroot_inherited(void);
+ int gf_chroot_gate(const char *op, const char *reason);
+ int gf_sb_mount(const char *dev_name, const struct path *path,
+ 		const char *type, unsigned long flags, void *data);
+diff --git a/security/gidfence/main.c b/security/gidfence/main.c
+index c7c5140..c255367 100644
+--- a/security/gidfence/main.c
++++ b/security/gidfence/main.c
+@@ -104,9 +104,16 @@ static const struct lsm_id gf_lsmid = {
+ 
+ static struct security_hook_list gf_hooks[] __ro_after_init = {
+ 	LSM_HOOK_INIT(task_alloc, gf_task_alloc),
++	LSM_HOOK_INIT(cred_prepare, gf_cred_prepare),
++	LSM_HOOK_INIT(cred_transfer, gf_cred_transfer),
++	LSM_HOOK_INIT(cred_free, gf_cred_free),
++	LSM_HOOK_INIT(task_fix_setgroups, gf_task_fix_setgroups),
++	LSM_HOOK_INIT(task_fix_setgid, gf_task_fix_setgid),
+ 	LSM_HOOK_INIT(socket_create, gf_socket_create),
+ 	LSM_HOOK_INIT(socket_bind, gf_socket_bind),
+ 	LSM_HOOK_INIT(socket_connect, gf_socket_connect),
++	LSM_HOOK_INIT(socket_sendmsg, gf_socket_sendmsg),
++	LSM_HOOK_INIT(sctp_bind_connect, gf_sctp_bind_connect),
+ 	LSM_HOOK_INIT(socket_listen, gf_socket_listen),
+ 	LSM_HOOK_INIT(socket_accept, gf_socket_accept),
+ 	LSM_HOOK_INIT(bprm_check_security, gf_bprm_check),
+diff --git a/security/gidfence/net.c b/security/gidfence/net.c
+index 3f39e98..cf0a2d0 100644
+--- a/security/gidfence/net.c
++++ b/security/gidfence/net.c
+@@ -3,7 +3,8 @@
+  * gidfence: network controls (docs/SPEC.md section 2).
+  *
+  *   net_none_gid  members may create AF_UNIX sockets only
+- *   net_out_gid   members may not connect() to a non-AF_UNIX address
++ *   net_out_gid   members may not connect() to a non-AF_UNIX address, nor
++ *                 name one when sending
+  *   net_in_gid    members may not bind(), listen() or accept() outside
+  *                 AF_UNIX
+  *
+@@ -12,8 +13,10 @@
+  * Behaviour modelled on the policy features of grsecurity 3.1 (Linux
+  * 4.9.24), used as a reference only; no grsecurity code is included.
+  */
++#include <linux/sctp.h>
+ #include <linux/socket.h>
+ #include <net/sock.h>
++#include <uapi/linux/sctp.h>
+ 
+ #include "gidfence.h"
+ 
+@@ -58,6 +61,44 @@ int gf_socket_connect(struct socket *sock, struct sockaddr *address,
+ 			   "net-out-group");
+ }
+ 
++/*
++ * Sending to a named address reaches the network without connect(): UDP,
++ * raw sockets, TCP Fast Open. The socket's family decides, because UDP also
++ * takes AF_UNSPEC for an IPv4 address. Sends without an address use a
++ * connection connect() or accept() allowed. Netlink talks to the local
++ * kernel only, and the C library needs it to look up host names.
++ */
++int gf_socket_sendmsg(struct socket *sock, struct msghdr *msg, int size)
++{
++	const struct sock *sk = sock->sk;
++
++	if (!msg->msg_name || !sk || sk->sk_kern_sock ||
++	    sk->sk_family == AF_NETLINK)
++		return 0;
++	return gf_net_gate(READ_ONCE(gf_config.net_out_gid), sk->sk_family,
++			   "sendmsg", "net-out-group");
++}
++
++/* SCTP takes addresses through socket options and control messages too. */
++int gf_sctp_bind_connect(struct sock *sk, int optname,
++			 struct sockaddr *address, int addrlen)
++{
++	switch (optname) {
++	case SCTP_SOCKOPT_BINDX_ADD:
++	case SCTP_PRIMARY_ADDR:
++	case SCTP_SET_PEER_PRIMARY_ADDR:
++		return gf_net_gate(READ_ONCE(gf_config.net_in_gid),
++				   sk->sk_family, "bind", "net-in-group");
++	case SCTP_SOCKOPT_CONNECTX:
++	case SCTP_PARAM_SET_PRIMARY:
++	case SCTP_PARAM_ADD_IP:
++	case SCTP_SENDMSG_CONNECT:
++		return gf_net_gate(READ_ONCE(gf_config.net_out_gid),
++				   sk->sk_family, "connect", "net-out-group");
++	}
++	return 0;
++}
++
+ int gf_socket_bind(struct socket *sock, struct sockaddr *address, int addrlen)
+ {
+ 	return gf_net_gate(READ_ONCE(gf_config.net_in_gid),
+diff --git a/security/gidfence/paths.c b/security/gidfence/paths.c
+index bc5f5a4..5e812da 100644
+--- a/security/gidfence/paths.c
++++ b/security/gidfence/paths.c
+@@ -91,7 +91,7 @@ int gf_file_open(struct file *file)
+ 
+ 	if (gid < 0 || file_inode(file)->i_sb->s_magic != PROC_SUPER_MAGIC)
+ 		return 0;
+-	if (uid_eq(current_uid(), GLOBAL_ROOT_UID) || gf_member(gid))
++	if (uid_eq(current_uid(), GLOBAL_ROOT_UID) || gf_member_now(gid))
+ 		return 0;
+ 	if (!gf_in_pid_net(file->f_path.dentry))
+ 		return 0;
+diff --git a/security/gidfence/procs.c b/security/gidfence/procs.c
+index 1e92bb6..7af3d6d 100644
+--- a/security/gidfence/procs.c
++++ b/security/gidfence/procs.c
+@@ -34,7 +34,7 @@ bool gidfence_proc_visible(struct task_struct *task)
+ 		return true;
+ 	if (task->flags & PF_KTHREAD)
+ 		return false;
+-	if (gf_member(READ_ONCE(gf_config.user_isolation_gid)))
++	if (gf_member_now(READ_ONCE(gf_config.user_isolation_gid)))
+ 		return true;
+ 
+ 	rcu_read_lock();
+-- 
+2.98.0
+

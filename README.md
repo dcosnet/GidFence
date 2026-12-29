@@ -27,9 +27,11 @@ source-based GNU/Linux forked from Source Mage, where it ships as two
 - [Kernel log records](#kernel-log-records)
 - [Administration after the lock](#administration-after-the-lock)
 - [Userland: gfadm and gfpax](#userland-gfadm-and-gfpax)
+- [What it does not stop](#what-it-does-not-stop)
 - [Where it comes from](#where-it-comes-from)
 - [What it is not](#what-it-is-not)
 - [Testing](#testing)
+- [Credits](#credits)
 - [License](#license)
 
 ## What it does
@@ -40,17 +42,20 @@ the restriction; nobody else notices anything.
 | Control | Members of the group... |
 |---|---|
 | No network | can create only AF_UNIX sockets |
-| No outgoing connections | cannot `connect()` outside AF_UNIX |
+| No outgoing connections | cannot `connect()` or send to an address outside AF_UNIX (so no answers over UDP or HTTP/3 either) |
 | No incoming connections | cannot `bind()`, `listen()` or `accept()` outside AF_UNIX |
 | Trusted execution | run and map code only from root-owned directories nobody else can write (or invert it: everyone *outside* the group is restricted) |
-| Owner directories | (every other non-root user) run programs only from root's or their own directories that nobody else can write, so nothing runs from `/tmp` |
+| Owner directories | (every other non-root user) run programs only from root's or their own directories that nobody else can write, so no program file in `/tmp` runs (scripts: see [What it does not stop](#what-it-does-not-stop)) |
 | Exec log | have every program they start recorded, with its arguments; optionally their directory changes too |
 | Symlink owner match | open a file through a symlink only when the link and the file have the same owner, checked race-free on the links the kernel followed |
 | `/proc/<pid>/net` | is readable only by root and members |
 | User isolation | (when on) each user sees only their own processes in `/proc`, `ps` and `top`; kernel threads are visible to root only; members see everyone |
-| Chroot hardening | (when on) programs in a chroot cannot mount, pivot, chroot again, make device nodes, set setuid bits, signal or trace outside it, or use system capabilities |
+| Chroot hardening | (when on) programs in a chroot cannot mount, pivot, chroot again, make device nodes, set setuid bits, enter another mount namespace, signal or trace outside it, or use the listed system capabilities |
 | Audit records | mounts, ptrace attaches, clock changes, programs killed by a crash signal and failed forks are recorded; nothing is refused |
 | Lock | once set, no setting changes until reboot, except from a password-protected administrator session |
+
+A restricted user cannot leave the group from inside a user namespace: the
+groups held before are kept and still count.
 
 No group number is built into the kernel. Everything is off at boot until
 userland names the groups and locks the settings.
@@ -91,6 +96,7 @@ A `git format-patch` series for **Linux 6.18.71**:
 | `0003` | audit records for mounts, ptrace, clock changes, crash signals and failed forks |
 | `0004` | the administrator password and sessions after the lock (securityfs) |
 | `0005` | user isolation of processes in `/proc` |
+| `0006` | group restrictions that hold in user namespaces, `net_out` on sends, chroot state that stays with a task |
 
 Most of GidFence lives in `security/gidfence/` and uses standard LSM hooks.
 A few controls need a small call from core kernel code, because no LSM hook
@@ -99,6 +105,7 @@ sees the event. They are declared in `include/linux/gidfence.h`:
 | File | Call |
 |---|---|
 | `fs/namei.c` | symlink owner match in `do_open()` |
+| `fs/namespace.c` | no `setns()` out of a chroot, in `mntns_install()` |
 | `fs/fs_struct.c` | the chdir log in `set_fs_pwd()` |
 | `kernel/signal.c` | the crash-signal record in `get_signal()` |
 | `kernel/fork.c` | the failed-fork record in `kernel_clone()` |
@@ -142,7 +149,7 @@ writes need `CAP_SYS_ADMIN`. `-1` means off.
 | Setting | Values | Effect |
 |---|---|---|
 | `net_none_gid` | -1 or GID | members: only AF_UNIX sockets |
-| `net_out_gid` | -1 or GID | members: no `connect()` outside AF_UNIX |
+| `net_out_gid` | -1 or GID | members: no `connect()` or addressed send outside AF_UNIX (netlink sends pass) |
 | `net_in_gid` | -1 or GID | members: no `bind`/`listen`/`accept` outside AF_UNIX |
 | `exec_trust_mode` | 0 off, 1 members, 2 non-members | who runs and maps code only from root-owned, unwritable directories |
 | `exec_trust_gid` | -1 or GID | the group `exec_trust_mode` refers to |
@@ -225,6 +232,29 @@ LOCK=yes
 The full guide, including the OscillateOS Server and Workstation profiles, is at
 [oscillateos.org/#gidfence](https://oscillateos.org/#gidfence).
 
+## What it does not stop
+
+GidFence is for ordinary users and service accounts. Know its limits:
+
+- **Root.** The lock does not hold against root by itself. Root who can load
+  a module can change anything. Add enforced module signatures
+  (`CONFIG_MODULE_SIG_FORCE`), kernel lockdown and
+  `kernel.kexec_load_disabled=1`, and set `kernel.yama.ptrace_scope` so other
+  processes cannot attach to an administrator's shell.
+- **Scripts.** Trusted execution judges program files and libraries.
+  `python3 /tmp/x.py` runs a trusted `python3`, so it passes.
+- **UDP reception.** `net_in_gid` does not cover a UDP socket that was never
+  bound. For no network at all, use `net_none_gid`.
+- **Socket lists.** `procnet_gid` closes `/proc/<pid>/net`; `ss` gets the same
+  facts over netlink.
+- **Log floods and secrets.** Exec records are not limited and go to the
+  kernel log, so old ones can be pushed out: ship the log to another place.
+  They hold program arguments, passwords on a command line included.
+
+Things that may surprise: `net_none` and `net_in` also cover netlink, which
+some programs use to list network interfaces, and the symlink rule refuses a
+root-owned link to your own file.
+
 ## Where it comes from
 
 The last public grsecurity release (3.1 for Linux 4.9.24, April 2017) served as
@@ -271,10 +301,22 @@ respective authors.
 
 The series is tested under QEMU with a busybox initramfs that exercises every
 setting, and a small static helper for the cases that need a real fault, a
-failed fork or a ptrace. The last run passed 123 checks on a kernel built with
-`PROVE_LOCKING` and `DEBUG_ATOMIC_SLEEP`, with no lockdep, RCU or sleep
-warnings. An earlier run of the first patch's 35 checks on 6.18 with RSBAC
+failed fork or a ptrace. 0.0.3 passed all 128 checks on the release
+configuration. They cover intended use; the three gaps closed in 0.0.3 do not
+have checks of their own yet. An earlier run passed 123 checks on a kernel
+built with `PROVE_LOCKING` and `DEBUG_ATOMIC_SLEEP`, with no lockdep, RCU or
+sleep warnings. An earlier run of the first patch's 35 checks on 6.18 with RSBAC
 and OpenPaX, RSBAC in soft mode, passed every one.
+
+The spec is [docs/SPEC.md](docs/SPEC.md) and the QEMU suite is in
+[tests](tests): `tests/run-qemu.sh BZIMAGE WORKDIR`.
+
+## Credits
+
+An independent review of GidFence 0.0.2 found the three gaps closed in
+0.0.3 (groups shed in a user namespace, sends that skip `connect()`, and the
+way out of chroot hardening) and most of what is listed under
+[What it does not stop](#what-it-does-not-stop). Thank you.
 
 ## License
 
